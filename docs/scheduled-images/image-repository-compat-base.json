@@ -1,0 +1,13 @@
+{
+  "repository": "IT-NuanxinPro/nuanXinProPic",
+  "baseCommit": "178d996e803315f3b82e6aee2da36f121cddc8b1",
+  "files": {
+    ".github/workflows/sync-all.yml": "ccad527f39731ef2aa660373ce9806c2bafee88e",
+    "scripts/upload-r2.sh": "5a80f0ab6659f15afa76eddeea79f02df7a4341a",
+    "scripts/process-metadata.js": "d8645f056f92429be3a1e81c4de35c2181d5b910",
+    "scripts/lib/timestamps.mjs": "27a1de275daaadec9c8b70121e78094a4228b3dd",
+    "scripts/generate-data.js": "e310fbd9a68e67b756bd8d04c62aa1f4f573e184",
+    "scripts/lib/push-with-rebase.sh": "94febb2cbe5457cf0bc1440425438cec90dc50b3",
+    "scripts/sync-bing.mjs": "43b52444349ae3f20546aa0ed1d9a4e050945b71"
+  }
+}

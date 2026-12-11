@@ -67,8 +67,11 @@ class GitHub:
             raise
         return commit["sha"]
 
-    def dispatch(self, workflow, ref, publication_id, minimum_data_ref):
-        return self.request("/actions/workflows/" + quote(workflow, safe="") + "/dispatches", "POST", {"ref": ref, "inputs": {"publication_id": publication_id, "minimum_data_ref": minimum_data_ref}})
+    def dispatch(self, workflow, ref, publication_id, minimum_data_ref, publication_kind="video"):
+        inputs = {"publication_id": publication_id, "minimum_data_ref": minimum_data_ref}
+        if publication_kind != "video":
+            inputs["publication_kind"] = publication_kind
+        return self.request("/actions/workflows/" + quote(workflow, safe="") + "/dispatches", "POST", {"ref": ref, "inputs": inputs})
 
     def workflow_runs(self, workflow):
         return self.request("/actions/workflows/" + quote(workflow, safe="") + "/runs?" + urlencode({"event": "workflow_dispatch", "per_page": 100}))["workflow_runs"]
@@ -78,9 +81,10 @@ class GitHub:
             raise ValueError("Invalid GitHub deployment run id")
         return self.request("/actions/runs/" + str(run_id))
 
-    def deployment_result(self, run_id):
-        artifacts = self.request("/actions/runs/" + str(run_id) + "/artifacts?name=video-publication-result&per_page=100")["artifacts"]
-        artifacts = [item for item in artifacts if item.get("name") == "video-publication-result" and not item.get("expired")]
+    def deployment_result(self, run_id, publication_kind="video"):
+        artifact_name = publication_kind + "-publication-result"
+        artifacts = self.request("/actions/runs/" + str(run_id) + "/artifacts?name=" + artifact_name + "&per_page=100")["artifacts"]
+        artifacts = [item for item in artifacts if item.get("name") == artifact_name and not item.get("expired")]
         if not artifacts:
             raise ValueError("Gallery deployment result artifact is missing or expired")
         artifact = max(artifacts, key=lambda item: item["id"])
@@ -162,8 +166,8 @@ def validate_deployment_result(result, publication_id, minimum_data_ref):
     return result
 
 
-def deploy_and_wait(gallery, workflow, ref, publication, data_sha, progress, check, deadline, poll_seconds=15):
-    marker = f"video:{publication['id']}:{data_sha}"
+def deploy_and_wait(gallery, workflow, ref, publication, data_sha, progress, check, deadline, poll_seconds=15, publication_kind="video"):
+    marker = f"{publication_kind}:{publication['id']}:{data_sha}"
     saved_id = publication.get("deploymentRunId")
     run = gallery.run(saved_id) if saved_id else None
     if run and run.get("display_title") != marker:
@@ -181,7 +185,10 @@ def deploy_and_wait(gallery, workflow, ref, publication, data_sha, progress, che
         # dispatch 返回时新 run 可能尚未出现在列表中，不能再次捡起旧失败 run。
         known = [item for item in gallery.workflow_runs(workflow) if item.get("display_title") == marker]
         dispatch_after_id = max((item["id"] for item in known), default=0)
-        gallery.dispatch(workflow, ref, publication["id"], data_sha)
+        if publication_kind == "video":
+            gallery.dispatch(workflow, ref, publication["id"], data_sha)
+        else:
+            gallery.dispatch(workflow, ref, publication["id"], data_sha, publication_kind=publication_kind)
     while time.monotonic() < deadline:
         check()
         if run is None:
@@ -196,7 +203,10 @@ def deploy_and_wait(gallery, workflow, ref, publication, data_sha, progress, che
             if run.get("status") == "completed":
                 if not deployment_succeeded(run):
                     raise RuntimeError("Gallery deployment completed without success")
-                result = validate_deployment_result(gallery.deployment_result(run["id"]), publication["id"], data_sha)
+                receipt = gallery.deployment_result(run["id"]) if publication_kind == "video" else gallery.deployment_result(run["id"], publication_kind=publication_kind)
+                if publication_kind != "video" and receipt.get("publicationKind") != publication_kind:
+                    raise ValueError("Gallery deployment result has the wrong publication kind")
+                result = validate_deployment_result(receipt, publication["id"], data_sha)
                 return {**result, "deploymentRunId": str(run["id"])}
         time.sleep(min(poll_seconds, max(0, deadline - time.monotonic())))
     raise TimeoutError("Gallery deployment did not complete before timeout")

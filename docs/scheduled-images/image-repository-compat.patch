@@ -1,0 +1,403 @@
+diff --git a/.github/workflows/sync-all.yml b/.github/workflows/sync-all.yml
+--- a/.github/workflows/sync-all.yml
++++ b/.github/workflows/sync-all.yml
+@@ -44,6 +44,9 @@
+ jobs:
+   sync:
+     runs-on: ubuntu-latest
++    env:
++      # 日常 Bing 同步不能覆盖预约图片的公开 JSON 或静态统计。
++      BING_ONLY: ${{ github.event.inputs.sync_wallpaper != 'true' && github.event.inputs.full_sync != 'true' }}
+ 
+     steps:
+       - name: Checkout repository
+@@ -210,8 +213,20 @@
+             bash ./scripts/lib/push-with-rebase.sh
+           fi
+ 
++      - name: Update Bing-only stats.json
++        if: steps.check.outputs.has_changes == 'true' && env.BING_ONLY == 'true'
++        run: |
++          NEW_TAG="${{ steps.version.outputs.new_tag }}"
++          TODAY=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')
++          node ./scripts/lib/bing-only-stats.mjs "$NEW_TAG" "$TODAY" "${{ steps.prev_count.outputs.bing }}"
++          git add stats.json
++          if ! git diff --cached --quiet; then
++            git commit -m "chore: update Bing stats for $NEW_TAG"
++          fi
++          bash ./scripts/lib/push-with-rebase.sh
++
+       - name: Update stats.json
+-        if: steps.check.outputs.has_changes == 'true'
++        if: steps.check.outputs.has_changes == 'true' && env.BING_ONLY != 'true'
+         run: |
+           NEW_TAG="${{ steps.version.outputs.new_tag }}"
+           TODAY=$(TZ='Asia/Shanghai' date +'%Y-%m-%d')
+@@ -308,6 +323,8 @@
+ 
+           if [ "${{ github.event.inputs.full_sync }}" == "true" ]; then
+             ./scripts/upload-r2.sh --full
++          elif [ "$BING_ONLY" = "true" ]; then
++            ./scripts/upload-r2.sh --bing-only
+           else
+             ./scripts/upload-r2.sh
+           fi
+@@ -329,20 +346,28 @@
+           R2_ENDPOINT="https://${CLOUDFLARE_ACCOUNT_ID}.r2.cloudflarestorage.com"
+           R2_BUCKET="wallpaper-images"
+ 
+-          # 上传 JSON 数据（--size-only 避免重复上传未变化的文件）
+-          aws s3 sync data/ "s3://$R2_BUCKET/data/" \
+-            --endpoint-url "$R2_ENDPOINT" \
+-            --content-type "application/json" \
+-            --size-only \
+-            --exclude "video.json" \
+-            --exclude "video/*" \
+-            --no-progress
+-
+-          # 单独强制上传 latest.json（内容变化但大小可能相同）
+-          if [ -f data/bing/latest.json ]; then
+-            aws s3 cp data/bing/latest.json "s3://$R2_BUCKET/data/bing/latest.json" \
++          if [ "$BING_ONLY" = "true" ]; then
++            aws s3 sync bing/meta/ "s3://$R2_BUCKET/data/bing/" \
+               --endpoint-url "$R2_ENDPOINT" \
+-              --content-type "application/json"
++              --content-type "application/json" --size-only --no-progress
++            aws s3 cp bing/meta/latest.json "s3://$R2_BUCKET/data/bing/latest.json" \
++              --endpoint-url "$R2_ENDPOINT" --content-type "application/json"
++          else
++            # 上传 JSON 数据（--size-only 避免重复上传未变化的文件）
++            aws s3 sync data/ "s3://$R2_BUCKET/data/" \
++              --endpoint-url "$R2_ENDPOINT" \
++              --content-type "application/json" \
++              --size-only \
++              --exclude "video.json" \
++              --exclude "video/*" \
++              --no-progress
++
++            # 单独强制上传 latest.json（内容变化但大小可能相同）
++            if [ -f data/bing/latest.json ]; then
++              aws s3 cp data/bing/latest.json "s3://$R2_BUCKET/data/bing/latest.json" \
++                --endpoint-url "$R2_ENDPOINT" \
++                --content-type "application/json"
++            fi
+           fi
+ 
+           echo "✅ JSON data uploaded"
+@@ -372,6 +397,16 @@
+           MOBILE_DIFF=$((MOBILE_NOW - MOBILE_PREV))
+           AVATAR_DIFF=$((AVATAR_NOW - AVATAR_PREV))
+           BING_DIFF=$((BING_NOW - BING_PREV))
++
++          # rebase 可能带入预约图片；Bing release 不把这些图片计为本次新增。
++          if [ "$BING_ONLY" = "true" ]; then
++            DESKTOP_NOW=$(jq -r '.total.desktop // 0' stats.json)
++            MOBILE_NOW=$(jq -r '.total.mobile // 0' stats.json)
++            AVATAR_NOW=$(jq -r '.total.avatar // 0' stats.json)
++            DESKTOP_DIFF=0
++            MOBILE_DIFF=0
++            AVATAR_DIFF=0
++          fi
+ 
+           # 格式化增量显示（正数加+号）
+           format_diff() {
+@@ -464,6 +499,16 @@
+           AVATAR_DIFF=$((AVATAR_NOW - AVATAR_PREV))
+           BING_DIFF=$((BING_NOW - BING_PREV))
+ 
++          # rebase 可能带入预约图片；Bing release 不把这些图片计为本次新增。
++          if [ "$BING_ONLY" = "true" ]; then
++            DESKTOP_NOW=$(jq -r '.total.desktop // 0' stats.json)
++            MOBILE_NOW=$(jq -r '.total.mobile // 0' stats.json)
++            AVATAR_NOW=$(jq -r '.total.avatar // 0' stats.json)
++            DESKTOP_DIFF=0
++            MOBILE_DIFF=0
++            AVATAR_DIFF=0
++          fi
++
+           # 格式化增量显示
+           format_diff() {
+             if [ "$1" -gt 0 ]; then echo "+$1"; elif [ "$1" -lt 0 ]; then echo "$1"; else echo "-"; fi
+diff --git a/scripts/upload-r2.sh b/scripts/upload-r2.sh
+--- a/scripts/upload-r2.sh
++++ b/scripts/upload-r2.sh
+@@ -8,6 +8,7 @@
+ # 用法：
+ #   ./scripts/upload-r2.sh                    # 增量同步
+ #   ./scripts/upload-r2.sh --full             # 全量同步
++#   ./scripts/upload-r2.sh --bing-only        # 仅同步 Bing 元数据
+ #   ./scripts/upload-r2.sh --dry-run          # 预览模式（不实际上传）
+ #
+ # 环境变量（必需）：
+@@ -40,6 +41,7 @@
+ # 解析参数
+ FULL_SYNC=false
+ DRY_RUN=false
++BING_ONLY=false
+ for arg in "$@"; do
+     case $arg in
+         --full)
+@@ -48,8 +50,15 @@
+         --dry-run)
+             DRY_RUN=true
+             ;;
++        --bing-only)
++            BING_ONLY=true
++            ;;
+     esac
+ done
++
++if [ "$BING_ONLY" = true ]; then
++    SYNC_DIRS=("bing/meta")
++fi
+ 
+ echo "=========================================="
+ echo "  Cloudflare R2 Upload Script"
+diff --git a/scripts/process-metadata.js b/scripts/process-metadata.js
+--- a/scripts/process-metadata.js
++++ b/scripts/process-metadata.js
+@@ -529,8 +529,9 @@
+         previewPath = series !== 'avatar' ? resolveDerivedAssetPath(imageRepoRoot, series, '', derivativeStem, 'preview') : null
+       }
+ 
++      index++
+       const wallpaperData = {
+-        id: `${series}-${++index}`,
++        id: data.id || `${series}-${index}`,
+         filename: filename,
+         category: data.category || '未分类',
+         path: imagePath,
+@@ -538,13 +539,18 @@
+         size: data.size || 0,
+         format: (data.format || 'jpg').toUpperCase(),
+         createdAt: data.createdAt,
+-        sha: '',
++        sha: data.sha256 || '',
+         cdnTag: data.cdnTag || newTag,
+         mediaType,
+         // AI 扩展字段
+         keywords: data.ai?.keywords || [],
+         description: data.ai?.description || '',
+         displayTitle: data.ai?.displayTitle || ''
++      }
++      if (data.batchId) {
++        wallpaperData.batchId = data.batchId
++        wallpaperData.batchSize = data.batchSize
++        wallpaperData.fileId = data.fileId
+       }
+ 
+       // 构建 tags 数组：包含分类 + AI 关键词（用于搜索）
+diff --git a/scripts/lib/timestamps.mjs b/scripts/lib/timestamps.mjs
+--- a/scripts/lib/timestamps.mjs
++++ b/scripts/lib/timestamps.mjs
+@@ -92,6 +92,11 @@
+   const previousTag = tags[index + 1] || null
+   const actual = scanStaticImages(root)
+   const total = emptyCounts(), added = emptyCounts()
++  const timestampFile = path.join(root, 'timestamps-backup-all.txt')
++  const scheduled = new Set((fs.existsSync(timestampFile) ? fs.readFileSync(timestampFile, 'utf8') : '')
++    .split('\n').map(parseTimestamp)
++    .filter(record => record && record.tag !== newTag && /^v0\.0\.0-schedule-/.test(record.tag) && tags.includes(record.tag))
++    .map(record => 'wallpaper/' + record.series + '/' + record.relativePath))
+   for (const record of actual.values()) total[record.series]++
+   const changed = previousTag
+     ? git('diff', '--name-only', '-z', '--diff-filter=A', '-M', previousTag, newTag, '--', 'wallpaper/')
+@@ -99,6 +104,7 @@
+   for (const name of new Set(changed.split('\0').filter(Boolean))) {
+     const [, series, ...parts] = name.split('/')
+     if (!SERIES.includes(series) || !IMAGE.test(name)) continue
++    if (scheduled.has(name)) continue
+     if (actual.has(series + '|' + parts.join('/'))) added[series]++
+   }
+   return { previousTag, total, added }
+diff --git a/scripts/lib/bing-only-stats.mjs b/scripts/lib/bing-only-stats.mjs
+new file mode 100644
+--- /dev/null
++++ b/scripts/lib/bing-only-stats.mjs
+@@ -0,0 +1,17 @@
++import fs from 'node:fs'
++import path from 'node:path'
++import { pathToFileURL } from 'node:url'
++
++export function updateBingStats(stats, bing, { tag, date, previous, now = Math.floor(Date.now() / 1000) }) {
++  if (!stats.total || !Array.isArray(stats.releases) || !Number.isSafeInteger(bing.total) || bing.total < 0 || !Number.isSafeInteger(previous) || previous < 0)
++    throw new Error('Bing统计或现有stats.json无效，停止以保留静态统计')
++  const release = { tag, date, added: { desktop: 0, mobile: 0, avatar: 0, bing: bing.total - previous }, publisher: 'github-actions[bot]' }
++  return { ...stats, total: { ...stats.total, bing: bing.total }, lastUpdated: now, releases: [release, ...stats.releases] }
++}
++
++if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
++  const [tag, date, previous] = process.argv.slice(2)
++  const stats = JSON.parse(fs.readFileSync('stats.json', 'utf8'))
++  const bing = JSON.parse(fs.readFileSync('bing/meta/index.json', 'utf8'))
++  fs.writeFileSync('stats.json', JSON.stringify(updateBingStats(stats, bing, { tag, date, previous: Number(previous) }), null, 2) + '\n')
++}
+diff --git a/scripts/images/tests/test_metadata_compat.mjs b/scripts/images/tests/test_metadata_compat.mjs
+new file mode 100644
+--- /dev/null
++++ b/scripts/images/tests/test_metadata_compat.mjs
+@@ -0,0 +1,80 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import { createRequire } from 'node:module'
++import { execFileSync } from 'node:child_process'
++import { releaseStatistics } from '../../lib/timestamps.mjs'
++
++const require = createRequire(import.meta.url)
++const { generateFrontendData } = require('../../process-metadata.js')
++
++function decode(value) {
++  const source = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='
++  const target = 'QWERTYUIOPASDFGHJKLZXCVBNMqwertyuiopasdfghjklzxcvbnm5678901234-_.'
++  const mapped = [...value.blob.slice(3)].reverse().map(char => source[target.indexOf(char)]).join('')
++  return JSON.parse(Buffer.from(mapped, 'base64').toString())
++}
++
++test('instant regeneration preserves scheduled identity, batch membership, hash and publication time', t => {
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scheduled-metadata-'))
++  const cwd = process.cwd()
++  t.after(() => {
++    process.chdir(cwd)
++    fs.rmSync(root, { recursive: true, force: true })
++  })
++  process.chdir(root)
++  const relativePath = 'wallpaper/desktop/风景/已预约-batch-file.jpg'
++  fs.mkdirSync(path.dirname(relativePath), { recursive: true })
++  fs.writeFileSync(relativePath, 'fixture')
++  const record = {
++    id: 'desktop-batch-file', batchId: 'batch-id', batchSize: 1, fileId: 'file-id',
++    filename: '已预约-batch-file.jpg', category: '风景', createdAt: '2026-12-12T01:00:00.000Z',
++    cdnTag: 'v0.0.0-schedule-batch-id', sha256: 'a'.repeat(64), size: 7, format: 'jpeg',
++    ai: { displayTitle: '远山', description: '日出群山', keywords: ['山峰'] },
++    resolution: { width: 1920, height: 1080 }, gitBlobs: { [relativePath]: 'b'.repeat(40) },
++  }
++  const metadata = { desktop: { series: 'desktop', images: { [relativePath]: record } } }
++  fs.writeFileSync('stats.json', JSON.stringify({ total: { video: 72 }, releases: [{ tag: record.cdnTag, added: { desktop: 1 } }] }))
++  generateFrontendData(metadata, path.join(root, 'data'), 'v1.5.21')
++  for (const file of ['data/desktop.json', 'data/desktop/latest.json', 'data/desktop/风景.json']) {
++    const [item] = decode(JSON.parse(fs.readFileSync(file)))
++    assert.equal(item.id, record.id)
++    assert.equal(item.batchId, record.batchId)
++    assert.equal(item.batchSize, record.batchSize)
++    assert.equal(item.fileId, record.fileId)
++    assert.equal(item.sha, record.sha256)
++    assert.equal(item.createdAt, record.createdAt)
++    assert.equal(item.cdnTag, record.cdnTag)
++  }
++  assert.deepEqual(metadata.desktop.images[relativePath], record)
++  const stats = JSON.parse(fs.readFileSync('stats.json'))
++  assert.equal(stats.total.video, 72)
++  assert.deepEqual(stats.releases[0].added, { desktop: 1 })
++})
++
++test('instant release increments exclude previously published scheduled images', t => {
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'scheduled-stats-'))
++  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
++  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'pipe' })
++  git('init', '-q')
++  git('config', 'user.email', 'test@example.invalid')
++  git('config', 'user.name', 'Test')
++  const add = (name, tag) => {
++    const target = path.join(root, 'wallpaper/desktop/风景', name)
++    fs.mkdirSync(path.dirname(target), { recursive: true })
++    fs.writeFileSync(target, name)
++    fs.appendFileSync(path.join(root, 'timestamps-backup-all.txt'), `desktop|风景/${name}|100|${tag}\n`)
++    git('add', '.')
++    git('commit', '-qm', name)
++    git('tag', tag)
++  }
++  add('旧图.jpg', 'v1.5.20')
++  add('预约图.jpg', 'v0.0.0-schedule-batch-one')
++  add('即时图.jpg', 'v1.5.21')
++  const stats = releaseStatistics(root, 'v1.5.21')
++  assert.equal(stats.previousTag, 'v1.5.20')
++  assert.deepEqual(stats.total, { desktop: 3, mobile: 0, avatar: 0 })
++  assert.deepEqual(stats.added, { desktop: 1, mobile: 0, avatar: 0 })
++})
+diff --git a/scripts/images/tests/test_bing_sync_compat.mjs b/scripts/images/tests/test_bing_sync_compat.mjs
+new file mode 100644
+--- /dev/null
++++ b/scripts/images/tests/test_bing_sync_compat.mjs
+@@ -0,0 +1,79 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import fs from 'node:fs'
++import os from 'node:os'
++import path from 'node:path'
++import { fileURLToPath } from 'node:url'
++import { execFileSync } from 'node:child_process'
++import { updateBingStats } from '../../lib/bing-only-stats.mjs'
++
++const repository = fileURLToPath(new URL('../../../', import.meta.url))
++function fixture(t) {
++  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bing-only-fixture-'))
++  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
++  const bin = path.join(root, 'bin')
++  fs.mkdirSync(bin)
++  fs.writeFileSync(path.join(bin, 'aws'), '#!/usr/bin/env node\nrequire("fs").appendFileSync(process.env.AWS_LOG, JSON.stringify(process.argv.slice(2)) + "\\n")\n', { mode: 0o755 })
++  for (const dir of ['wallpaper/desktop', 'thumbnail/desktop', 'preview/desktop', 'bing/meta', 'data/desktop', 'data/bing']) {
++    fs.mkdirSync(path.join(root, dir), { recursive: true })
++    fs.writeFileSync(path.join(root, dir, 'latest.json'), '{}')
++  }
++  const log = path.join(root, 'aws.jsonl')
++  const env = { ...process.env, PATH: bin + path.delimiter + process.env.PATH, AWS_LOG: log, CLOUDFLARE_ACCOUNT_ID: 'fixture', CLOUDFLARE_R2_ACCESS_KEY: 'mock', CLOUDFLARE_R2_SECRET_KEY: 'mock', GITHUB_OUTPUT: path.join(root, 'outputs'), BING_ONLY: 'true' }
++  return { root, env, calls: () => fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) }
++}
++
++test('Bing release preserves every static total and records zero static additions', () => {
++  const original = { total: { desktop: 102, mobile: 80, avatar: 20, video: 9, bing: 12 }, series: { desktop: { custom: true } }, releases: [{ tag: 'v0.0.0-schedule-one', added: { desktop: 2 } }], custom: 'keep' }
++  const before = structuredClone(original)
++  const result = updateBingStats(original, { total: 13 }, { tag: 'v1.5.21', date: '2026-12-11', previous: 12, now: 123 })
++  assert.deepEqual(result.total, { ...before.total, bing: 13 })
++  assert.deepEqual(result.releases[0].added, { desktop: 0, mobile: 0, avatar: 0, bing: 1 })
++  assert.deepEqual(result.releases.slice(1), before.releases)
++  assert.deepEqual(result.series, before.series)
++  assert.equal(result.custom, 'keep')
++  assert.deepEqual(original, before)
++})
++
++test('Bing media upload never scans or uploads static image directories', t => {
++  const f = fixture(t)
++  execFileSync('bash', [path.join(repository, 'scripts/upload-r2.sh'), '--bing-only'], { cwd: f.root, env: f.env, stdio: 'pipe' })
++  assert.deepEqual(f.calls().map(args => args[2]), ['bing/meta/'])
++})
++
++test('Bing JSON branch only uploads authoritative Bing JSON, including same-size latest', t => {
++  const f = fixture(t)
++  const workflow = fs.readFileSync(path.join(repository, '.github/workflows/sync-all.yml'), 'utf8')
++  const step = workflow.split('      - name: Upload JSON data to R2\n')[1].split('\n      - name:')[0]
++  const script = step.split('        run: |\n')[1].split('\n').map(line => line.slice(10)).join('\n')
++  execFileSync('bash', ['-e', '-c', script], { cwd: f.root, env: f.env, stdio: 'pipe' })
++  const calls = f.calls()
++  assert.ok(calls.every(args => args[2].startsWith('bing/meta/') && args[3].startsWith('s3://wallpaper-images/data/bing/')))
++  assert.ok(calls.some(args => args[1] === 'cp' && args[2] === 'bing/meta/latest.json'))
++})
++
++test('explicit full sync retains the original static and Bing media directories', t => {
++  const f = fixture(t)
++  execFileSync('bash', [path.join(repository, 'scripts/upload-r2.sh'), '--full'], { cwd: f.root, env: f.env, stdio: 'pipe' })
++  assert.deepEqual(f.calls().map(args => args[2]), ['wallpaper/', 'thumbnail/', 'preview/', 'bing/meta/'])
++})
++
++test('workflow shell steps remain syntactically valid for manual full sync', () => {
++  const workflow = fs.readFileSync(path.join(repository, '.github/workflows/sync-all.yml'), 'utf8')
++  for (const block of workflow.split('        run: |\n').slice(1)) {
++    const lines = []
++    for (const line of block.split('\n')) {
++      if (line && !line.startsWith('          ')) break
++      lines.push(line.slice(10))
++    }
++    execFileSync('bash', ['-n'], { input: lines.join('\n').replace(/\$\{\{[\s\S]*?\}\}/g, '0'), stdio: ['pipe', 'pipe', 'pipe'] })
++  }
++})
++
++test('push helper stops on rebase conflict without force push or conflict overrides', t => {
++  const f = fixture(t)
++  const log = path.join(f.root, 'git.log')
++  fs.writeFileSync(path.join(f.root, 'bin/git'), '#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "$GIT_LOG"\nexit 1\n', { mode: 0o755 })
++  assert.throws(() => execFileSync('bash', [path.join(repository, 'scripts/lib/push-with-rebase.sh')], { cwd: f.root, env: { ...f.env, GIT_LOG: log }, stdio: 'pipe' }))
++  assert.equal(fs.readFileSync(log, 'utf8'), 'push origin HEAD:main\npull --rebase origin main\n')
++})

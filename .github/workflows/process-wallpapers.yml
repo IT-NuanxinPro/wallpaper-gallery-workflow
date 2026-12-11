@@ -14,6 +14,7 @@ on:
 concurrency:
   group: process-wallpapers
   cancel-in-progress: false  # 不取消正在运行的，排队执行
+  queue: max
 
 env:
   IMAGE_REPO: IT-NuanxinPro/nuanXinProPic
