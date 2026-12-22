@@ -9,6 +9,7 @@ from video.api import HTTPFailure
 from video.publish import GitHub as VideoGitHub, HeadConflict, json_bytes
 
 from . import catalog
+from .releases import publish_release
 
 
 class GitHub(VideoGitHub):
@@ -103,7 +104,7 @@ class GitHub(VideoGitHub):
         for series in {file["series"] for file in task["files"]}:
             if previous["stats.json"].get("total", {}).get(series) != expected["stats.json"]["total"][series]:
                 return False
-        return any(item.get("batchId") == task["id"] and item.get("tag") == catalog.release_tag(task) for item in previous["stats.json"].get("releases", []))
+        return any(item.get("batchId") == task["id"] and item.get("resourceTag", item.get("tag")) == catalog.release_tag(task) for item in previous["stats.json"].get("releases", []))
 
     def commit(self, head, files, objects, message):
         parent = self.request("/git/commits/" + head)
@@ -146,12 +147,7 @@ class GitHub(VideoGitHub):
         paths = [key for file in task["files"] for key in catalog.final_keys(task, file).values()]
         if tagged_tree.get("truncated") or any(path not in tagged_blobs or tagged_blobs[path] != self.blobs.get(path) for path in paths):
             raise ValueError("Scheduled image tag does not contain the frozen batch assets")
-        try:
-            self.request("/releases/tags/" + quote(tag, safe=""))
-        except HTTPFailure as error:
-            if error.status != 404:
-                raise
-            self.request("/releases", "POST", {"tag_name": tag, "name": tag, "body": f"预约图片批次 {task['id']}，共 {len(task['files'])} 张。", "make_latest": "false"})
+        return publish_release(self, task, target)
 
 
 def commit_batch(github, task, objects, attempts=5):

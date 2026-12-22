@@ -157,8 +157,10 @@ def build_catalog(previous, task):
             envelope(f"data/{series}/{category}.json", groups[category], category=category)
         stats.setdefault("total", {})[series] = len(items)
         stats.setdefault("series", {})[series] = {**stats.get("series", {}).get(series, {}), "count": len(items), "categories": [item["name"] for item in categories]}
-    old_release = next((item for item in stats.get("releases", []) if item.get("tag") == tag), {})
-    release = {**old_release, "tag": tag, "batchId": task["id"], "date": local_time.strftime("%Y-%m-%d"), "added": counts, "publisher": task["owner"]}
-    stats.update({"lastUpdated": updated_at, "releases": [release] + [item for item in stats.get("releases", []) if item.get("tag") != tag]})
+    old_release = next((item for item in stats.get("releases", []) if item.get("batchId") == task["id"]), {})
+    release = {**old_release, "tag": old_release.get("tag", tag), "resourceTag": tag, "batchId": task["id"],
+               "date": local_time.strftime("%Y-%m-%d"), "added": {series: counts.get(series, 0) for series in ("desktop", "mobile", "avatar")},
+               "total": copy.deepcopy(old_release.get("total", stats["total"])), "publisher": task["owner"]}
+    stats.update({"lastUpdated": updated_at, "releases": [release] + [item for item in stats.get("releases", []) if item.get("batchId") != task["id"]]})
     files.update({"stats.json": stats, "timestamps-backup-all.txt": timestamps})
     return files

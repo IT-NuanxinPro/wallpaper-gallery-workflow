@@ -86,9 +86,10 @@ fs.writeFileSync('$stats_file', JSON.stringify(stats, null, 2));
 publish_github_release() {
     local tag="$1" body="$2"
     if gh release view "$tag" --json tagName >/dev/null 2>&1; then
-        gh release edit "$tag" --title "$tag" --notes "$body" --latest
+        gh release edit "$tag" --title "$tag" --notes "$body"
     else
-        gh release create "$tag" --title "$tag" --notes "$body" --latest
+        gh api 'repos/{owner}/{repo}/releases' --method POST \
+            -f tag_name="$tag" -f name="$tag" -f body="$body" -f make_latest=legacy
     fi
 }
 

@@ -86,10 +86,18 @@ export function releaseStatistics(root, newTag) {
   root = path.resolve(root)
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }).trimEnd()
   git('rev-parse', '--verify', newTag + '^{commit}')
-  const tags = git('tag', '--merged', newTag, '--list', 'v*', '--sort=-version:refname').split('\n').filter(Boolean)
-  const index = tags.indexOf(newTag)
-  if (index < 0) throw new Error('发布版本不是已存在的版本标签')
-  const previousTag = tags[index + 1] || null
+  const references = git('for-each-ref', '--merged=' + newTag, '--sort=-version:refname', '--format=%(refname:short)|%(objectname)|%(*objectname)', 'refs/tags/v*')
+    .split('\n').filter(Boolean).map(line => line.split('|'))
+  const tags = references.map(([tag]) => tag)
+  if (!tags.includes(newTag)) throw new Error('发布版本不是已存在的版本标签')
+  const versionsByCommit = new Map()
+  for (const [tag, object, peeled] of references) {
+    const commit = peeled || object
+    if (tag !== newTag && /^v\d+\.\d+\.\d+$/.test(tag) && !versionsByCommit.has(commit)) versionsByCommit.set(commit, tag)
+  }
+  // 旧预约批次可能迟到领到更大的版本号，增量基线必须沿提交历史选择。
+  const previousCommit = git('rev-list', '--first-parent', newTag).split('\n').find(commit => versionsByCommit.has(commit))
+  const previousTag = versionsByCommit.get(previousCommit) || null
   const actual = scanStaticImages(root)
   const total = emptyCounts(), added = emptyCounts()
   const timestampFile = path.join(root, 'timestamps-backup-all.txt')

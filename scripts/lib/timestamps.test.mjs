@@ -57,6 +57,27 @@ test('release increments use unique added Git paths, never repaired timestamp ta
  assert.deepEqual(releaseStatistics(root,'v1.0.2'),stats)
 })
 
+test('a delayed scheduled release with a higher version does not recount an intervening instant release', t => {
+ const {root,file,git}=fixture(t)
+ git('init','-q');git('config','user.email','test@example.test');git('config','user.name','Test')
+ file('desktop/base.jpg')
+ git('add','.');git('commit','-qm','base');git('tag','v1.5.70')
+ file('desktop/scheduled-a.jpg')
+ fs.writeFileSync(path.join(root,'timestamps-backup-all.txt'),'desktop|scheduled-a.jpg|100|v0.0.0-schedule-a\n')
+ git('add','.');git('commit','-qm','scheduled A');git('tag','v0.0.0-schedule-a')
+ const scheduledCommit=git('rev-parse','HEAD')
+ file('desktop/instant-b.jpg');file('mobile/instant-b.jpg')
+ git('add','.');git('commit','-qm','instant B');git('tag','-a','v1.5.71','-m','instant B')
+ git('tag','v1.5.72',scheduledCommit)
+ file('desktop/instant-c.jpg')
+ git('add','.');git('commit','-qm','instant C');git('tag','v1.5.73')
+ const stats=releaseStatistics(root,'v1.5.73')
+ assert.equal(stats.previousTag,'v1.5.71')
+ assert.deepEqual(stats.total,{desktop:4,mobile:1,avatar:0})
+ assert.deepEqual(stats.added,{desktop:1,mobile:0,avatar:0})
+ assert.deepEqual(releaseStatistics(root,'v1.5.73'),stats)
+})
+
 test('update shell accepts relative project root and repeated execution never retags old images', t => {
  const {root,file}=fixture(t)
  file('mobile/旧图||.jpg');file('desktop/角色 [123].png')
@@ -109,8 +130,9 @@ test('publish retry upserts stats tag and edits existing release without touchin
  fs.writeFileSync(path.join(bin,'gh'),'#!/bin/bash\nprintf "%s\\n" "$*" >> "$GH_TEST_LOG"\nif [ "$1 $2" = "release view" ]; then exit "${GH_VIEW_STATUS:-0}"; fi\n',{mode:0o755})
  for(const status of ['0','1'])execFileSync('bash',['-c','source "$1"; publish_github_release v1.0.2 "test body"','test',script],{env:{...process.env,PATH:bin+':'+process.env.PATH,GH_TEST_LOG:log,GH_VIEW_STATUS:status}})
  const lines=fs.readFileSync(log,'utf8')
- assert.match(lines,/release edit v1.0.2 --title v1.0.2 --notes test body --latest/)
- assert.match(lines,/release create v1.0.2 --title v1.0.2 --notes test body --latest/)
+ assert.match(lines,/release edit v1.0.2 --title v1.0.2 --notes test body\n/)
+ assert.match(lines,/api repos\/\{owner\}\/\{repo\}\/releases --method POST -f tag_name=v1.0.2 -f name=v1.0.2 -f body=test body -f make_latest=legacy/)
+ assert.doesNotMatch(lines,/--latest/)
  assert.doesNotMatch(lines,/delete|upload/)
 })
 
@@ -131,6 +153,38 @@ test('integrity and rollback preserve complete pipe paths', t => {
  assert.equal(fs.existsSync(path.join(root,'wallpaper/mobile/人像/保留||图.jpg')),true)
  assert.equal(fs.readFileSync(path.join(root,'timestamps-backup-all.txt'),'utf8'),'mobile|人像/保留||图.jpg|100|v1.0.1\n')
  assert.equal(JSON.parse(fs.readFileSync(path.join(root,'stats.json'),'utf8')).total.video,72)
+})
+
+test('legacy rollback rejects scheduled releases before changing images, history or Git refs', t => {
+ const {root,file,git}=fixture(t)
+ file('desktop/scheduled.jpg')
+ const timestamps='desktop|scheduled.jpg|100|v0.0.0-schedule-one\n'
+ fs.writeFileSync(path.join(root,'timestamps-backup-all.txt'),timestamps)
+ git('init','-q');git('config','user.email','test@example.test');git('config','user.name','Test');git('add','.');git('commit','-qm','scheduled batch')
+ git('tag','v1.5.71');git('tag','v0.0.0-schedule-one')
+ const head=git('rev-parse','HEAD'), tags=git('show-ref','--tags')
+ const gitPath=execFileSync('which',['git'],{encoding:'utf8'}).trim()
+ const bin=path.join(root,'stub-bin');fs.mkdirSync(bin)
+ const log=path.join(root,'operations.log')
+ fs.writeFileSync(path.join(bin,'git'),'#!/bin/bash\nprintf "git %s\\n" "$*" >> "$ROLLBACK_TEST_LOG"\nif [ "$1" = fetch ]; then exit 0; fi\nexec "$REAL_GIT" "$@"\n',{mode:0o755})
+ fs.writeFileSync(path.join(bin,'gh'),'#!/bin/bash\nprintf "gh %s\\n" "$*" >> "$ROLLBACK_TEST_LOG"\n',{mode:0o755})
+ for(const fields of [{batchId:'one'},{resourceTag:'v0.0.0-schedule-one'},{batchId:'one',resourceTag:'v0.0.0-schedule-one'}]) {
+   const stats=JSON.stringify({total:{desktop:1},releases:[{tag:'v1.5.71',added:{desktop:1},...fields}]})
+   fs.writeFileSync(path.join(root,'stats.json'),stats)
+   for(const target of ['v1.5.71',...(fields.resourceTag ? [fields.resourceTag] : [])]) {
+     fs.writeFileSync(log,'')
+     assert.throws(()=>execFileSync('bash',[path.resolve('scripts/rollback.sh'),root,target],{stdio:'pipe',env:{...process.env,PATH:bin+':'+process.env.PATH,REAL_GIT:gitPath,ROLLBACK_TEST_LOG:log,ROLLBACK_RESULT_FILE:path.join(root,'result.txt')}}),error=>{
+       assert.match(error.stderr.toString(),/预约批次不支持此回滚入口/)
+       return error.status===1
+     })
+     assert.equal(fs.readFileSync(path.join(root,'stats.json'),'utf8'),stats)
+     assert.equal(fs.readFileSync(path.join(root,'timestamps-backup-all.txt'),'utf8'),timestamps)
+     assert.equal(fs.readFileSync(path.join(root,'wallpaper/desktop/scheduled.jpg'),'utf8'),'desktop/scheduled.jpg')
+     assert.equal(git('rev-parse','HEAD'),head);assert.equal(git('show-ref','--tags'),tags)
+     assert.equal(fs.existsSync(path.join(root,'result.txt')),false)
+     assert.doesNotMatch(fs.readFileSync(log,'utf8'),/git (?:add|commit|push|config)|git tag -d|gh /)
+   }
+ }
 })
 
 test('CLI resolves symlinked script locations and emits statistics', t => {

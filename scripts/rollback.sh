@@ -61,6 +61,16 @@ main() {
         target_tag="$latest_tag"
     fi
 
+    node - "$stats_file" "$target_tag" <<'NODE'
+const fs = require('node:fs')
+const [file, tag] = process.argv.slice(2)
+const stats = JSON.parse(fs.readFileSync(file, 'utf8'))
+if ((stats.releases || []).some(release => (release.tag === tag || release.resourceTag === tag) && (release.batchId || release.resourceTag))) {
+    console.error('预约批次不支持此回滚入口；已停止，图片和发布记录未修改。')
+    process.exit(1)
+}
+NODE
+
     # 验证 tag 存在
     if ! git tag -l | grep -q "^${target_tag}$"; then
         echo -e "${RED}❌ Tag ${target_tag} 不存在${NC}"
